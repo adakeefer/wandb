@@ -8,7 +8,6 @@ import (
 
 	"github.com/wandb/wandb/core/internal/nullify"
 	"github.com/wandb/wandb/core/internal/observability"
-	"github.com/wandb/wandb/core/internal/pathtree"
 	"github.com/wandb/wandb/core/internal/runsummary"
 )
 
@@ -37,16 +36,31 @@ type FileStreamState struct {
 	// to properly resume such a run we must update the last line.
 	SummaryLineNum int
 
-	// RunSummary is the run's full summary.
+	// RunSummary is the run summary for the next request.
 	//
-	// It may be nil if the run has no summary.
+	// With IncrementalSummaries, this is the changes to the run's summary
+	// that have not been sent. Otherwise, it is the run's full summary.
+	//
+	// It may be nil.
 	RunSummary *runsummary.RunSummary
 
-	// LastRunSummarySize is the size in bytes of the last serialized summary.
-	LastRunSummarySize int
+	// IncrementalSummaries is whether each summary in a request should
+	// contain only the values that changed since the last one sent,
+	// leaving out latest history values, which the backend takes from
+	// the run's history.
+	//
+	// It does not change after the first request.
+	IncrementalSummaries bool
 
-	// SummaryDelta is whether the backend accepts summary deltas.
-	SummaryDelta bool
+	// UnsentSummary is the serialized RunSummary if it did not fit in
+	// a previous request.
+	UnsentSummary string
+
+	// LastRunSummarySize is the size in bytes of the RunSummary's
+	// last successfully serialized JSON value.
+	//
+	// If there is a non-empty UnsentSummary, this is its length.
+	LastRunSummarySize int
 
 	// ConsoleLineOffset is an offset to add to all console updates.
 	//
@@ -77,7 +91,7 @@ func (s *FileStreamState) IsAtSizeLimit(request *FileStreamRequest) bool {
 	// Use the last summary size to approximate the next.
 	// It is too expensive to serialize the summary every time and too complex
 	// to track its size incrementally.
-	if !request.SummaryUpdates.IsEmpty() {
+	if !request.SummaryUpdates.IsEmpty() || s.UnsentSummary != "" {
 		approxSize += s.LastRunSummarySize
 		if approxSize >= s.MaxRequestSizeBytes {
 			return true
@@ -108,15 +122,16 @@ func (s *FileStreamState) Pop(
 
 	s.popHistory(builder, request)
 	s.popEvents(builder, request)
-	if !request.SummaryUpdates.IsEmpty() {
-		s.popSummary(builder, request, false, logger, printer)
-	}
+	s.popSummary(builder, request, logger, printer)
 	s.popConsoleLines(builder, request)
 
 	s.popUploadedFiles(builder, request)
 	s.popPreempting(builder, request)
 
-	s.popFinish(builder, request, logger, printer)
+	if !builder.HasMore && request.Complete {
+		builder.Complete = true
+		builder.ExitCode = request.ExitCode
+	}
 
 	return builder.Build(), builder.HasMore
 }
@@ -182,97 +197,89 @@ func (s *FileStreamState) popEvents(
 func (s *FileStreamState) popSummary(
 	builder *requestJSONBuilder,
 	request *FileStreamRequest,
-	checkpoint bool,
 	logger *observability.CoreLogger,
 	printer *observability.Printer,
 ) {
-	// In delta mode, send buffered history first so a later row can't
-	// overwrite an explicit summary value.
-	if s.SummaryDelta && len(request.HistoryLines) > 0 {
+	// With incremental summaries, send buffered history first so that a
+	// later row can't overwrite a summary value that is not from history.
+	if s.IncrementalSummaries && len(request.HistoryLines) > 0 {
 		return
 	}
 
-	updates := request.SummaryUpdates
-	isDelta := s.SummaryDelta && !checkpoint && !updates.HasRemovals()
-	line := request.deferredSummary
-	if line == nil {
-		line = s.summaryLine(updates, isDelta, checkpoint, logger, printer)
-	}
-	if line != nil {
-		if !builder.TryAddSize(len(line)) {
-			request.deferredSummary = line
-			builder.HasMore = true
+	if !request.SummaryUpdates.IsEmpty() {
+		if s.RunSummary == nil {
+			s.RunSummary = runsummary.New()
+		}
+
+		if s.IncrementalSummaries {
+			request.SummaryUpdates.ApplyWithoutHistory(s.RunSummary)
+		} else {
+			request.SummaryUpdates.Apply(s.RunSummary)
+		}
+		request.SummaryUpdates = nil
+
+		if s.IncrementalSummaries && s.RunSummary.IsEmpty() {
+			// There are no changes to send, including any that were unsent.
+			s.RunSummary = nil
+			s.UnsentSummary = ""
 			return
 		}
-		builder.SummaryChunk.Offset = s.SummaryLineNum
-		builder.SummaryChunk.Content = []string{string(line)}
-		builder.SummaryDelta = isDelta
-	}
-	request.deferredSummary = nil
-	request.SummaryUpdates = nil
-}
 
-func (s *FileStreamState) summaryLine(
-	updates *runsummary.Updates,
-	isDelta, checkpoint bool,
-	logger *observability.CoreLogger,
-	printer *observability.Printer,
-) []byte {
-	if s.RunSummary == nil {
-		s.RunSummary = runsummary.New()
-	}
-	var delta *pathtree.PathTree[any]
-	if isDelta {
-		delta = pathtree.New[any]()
-	}
-	if err := updates.ApplyWithDelta(s.RunSummary, delta); err != nil {
-		logger.CaptureError(
-			"filestream",
-			fmt.Errorf("filestream: error applying summary updates: %v", err),
-		)
-	}
-
-	var summaryJSON []byte
-	var err error
-	if delta != nil {
-		if delta.IsEmpty() {
-			return nil
+		summaryJSON, err := s.RunSummary.Serialize()
+		if err != nil {
+			// On error, we don't modify UnsentSummary so that we still upload
+			// a previous successfully-serialized value.
+			logger.CaptureError(
+				"filestream",
+				fmt.Errorf("filestream: failed to serialize summary: %v", err),
+			)
+		} else {
+			s.UnsentSummary = string(summaryJSON)
+			s.LastRunSummarySize = len(summaryJSON)
 		}
-		summaryJSON, err = delta.ToExtendedJSON()
-	} else {
-		summaryJSON, err = s.RunSummary.Serialize()
-	}
-	if err != nil {
-		logger.CaptureError(
-			"filestream",
-			fmt.Errorf("filestream: failed to serialize summary: %v", err),
-		)
-		return nil
 	}
 
-	s.LastRunSummarySize = len(summaryJSON)
+	if s.UnsentSummary == "" {
+		return
+	}
 
-	if len(summaryJSON) > s.MaxFileLineSize {
+	if len(s.UnsentSummary) > s.MaxFileLineSize {
 		logger.Warn(
 			"filestream: run summary line too long, skipping",
-			"len", len(summaryJSON),
+			"len", len(s.UnsentSummary),
 			"max", s.MaxFileLineSize,
-			"checkpoint", checkpoint,
 		)
-		if !checkpoint {
-			printer.
-				AtMostEvery(time.Minute).
-				Warnf(
-					"Skipped uploading summary data that exceeded"+
-						" size limit (%d > %d bytes).",
-					len(summaryJSON),
-					s.MaxFileLineSize,
-				)
+		printer.
+			AtMostEvery(time.Minute).
+			Warnf(
+				"Skipped uploading summary data that exceeded"+
+					" size limit (%d > %d bytes).",
+				len(s.UnsentSummary),
+				s.MaxFileLineSize,
+			)
+
+		// Clear the unsent value; we will not attempt to send it unless
+		// it is modified, in which case it'll be serialized again.
+		s.UnsentSummary = ""
+		if s.IncrementalSummaries {
+			// Otherwise, every later summary would also be too long.
+			s.RunSummary = nil
 		}
-		return nil
+		return
 	}
 
-	return summaryJSON
+	if !builder.TryAddSize(len(s.UnsentSummary)) {
+		builder.HasMore = true
+		return
+	}
+
+	builder.SummaryChunk.Offset = s.SummaryLineNum
+	builder.SummaryChunk.Content = []string{s.UnsentSummary}
+	builder.SummaryDelta = s.IncrementalSummaries
+	s.UnsentSummary = ""
+	if s.IncrementalSummaries {
+		s.RunSummary = nil
+	}
 }
 
 func (s *FileStreamState) popConsoleLines(
@@ -317,31 +324,6 @@ func (s *FileStreamState) popPreempting(
 	request.Preempting = false
 }
 
-func (s *FileStreamState) popFinish(
-	builder *requestJSONBuilder,
-	request *FileStreamRequest,
-	logger *observability.CoreLogger,
-	printer *observability.Printer,
-) {
-	if !request.Complete || builder.HasMore {
-		return
-	}
-	// The final request has one summary line. A full line from a removal
-	// already serves as the checkpoint. A delta needs to go out first.
-	if builder.SummaryDelta {
-		builder.HasMore = true
-		return
-	}
-	if s.SummaryDelta && s.RunSummary != nil && len(builder.SummaryChunk.Content) == 0 {
-		s.popSummary(builder, request, true, logger, printer)
-		if builder.HasMore {
-			return
-		}
-	}
-	builder.Complete = true
-	builder.ExitCode = request.ExitCode
-}
-
 // requestJSONBuilder builds a [FileStreamRequestJSON].
 type requestJSONBuilder struct {
 	ApproxSizeBytes, MaxSizeBytes int
@@ -352,8 +334,10 @@ type requestJSONBuilder struct {
 	SummaryChunk      OffsetAndContent
 	ConsoleLinesChunk OffsetAndContent
 
-	Uploaded     []string
-	Preempting   bool
+	Uploaded   []string
+	Preempting bool
+
+	// SummaryDelta is whether SummaryChunk is an incremental summary.
 	SummaryDelta bool
 
 	Complete bool
@@ -386,7 +370,6 @@ func (x *requestJSONBuilder) Build() *FileStreamRequestJSON {
 	}
 	if len(x.SummaryChunk.Content) > 0 {
 		json.Files[SummaryFileName] = x.SummaryChunk
-		json.SummaryDelta = x.SummaryDelta
 	}
 	if len(x.ConsoleLinesChunk.Content) > 0 {
 		json.Files[OutputFileName] = x.ConsoleLinesChunk
@@ -394,6 +377,7 @@ func (x *requestJSONBuilder) Build() *FileStreamRequestJSON {
 
 	json.Uploaded = x.Uploaded
 	json.Preempting = nullify.NilIfZero(x.Preempting)
+	json.SummaryDelta = x.SummaryDelta
 
 	if x.Complete {
 		complete := x.Complete

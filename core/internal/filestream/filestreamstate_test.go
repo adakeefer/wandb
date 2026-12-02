@@ -1,7 +1,6 @@
 package filestream_test
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,9 +9,9 @@ import (
 	. "github.com/wandb/wandb/core/internal/filestream"
 	"github.com/wandb/wandb/core/internal/observability"
 	"github.com/wandb/wandb/core/internal/observabilitytest"
+	"github.com/wandb/wandb/core/internal/pathtree"
 	"github.com/wandb/wandb/core/internal/runsummary"
 	"github.com/wandb/wandb/core/internal/sparselist"
-	spb "github.com/wandb/wandb/core/pkg/service_go_proto"
 )
 
 // pop invokes [FileStreamState.Pop] with a test logger and printer.
@@ -57,9 +56,19 @@ func TestState_IsAtSizeLimit_SummaryUpdates(t *testing.T) {
 		LastRunSummarySize:  11,
 	}
 	request := &FileStreamRequest{}
-	request.SummaryUpdates = runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{{Key: "xyz", ValueJson: "1"}},
-	})
+	request.SummaryUpdates = runsummary.NoUpdates().
+		Set(pathtree.PathOf("xyz"), 1)
+
+	assert.True(t, state.IsAtSizeLimit(request))
+}
+
+func TestState_IsAtSizeLimit_UnsentSummary(t *testing.T) {
+	state := &FileStreamState{
+		MaxRequestSizeBytes: 10,
+		LastRunSummarySize:  26,
+		UnsentSummary:       "this is 26 characters long",
+	}
+	request := &FileStreamRequest{}
 
 	assert.True(t, state.IsAtSizeLimit(request))
 }
@@ -177,9 +186,8 @@ func TestState_Pop_PartialEvents(t *testing.T) {
 func TestState_Pop_AllSummaryUpdates(t *testing.T) {
 	state := &FileStreamState{MaxFileLineSize: 99, SummaryLineNum: 7}
 	request := &FileStreamRequest{}
-	request.SummaryUpdates = runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{{Key: "xyz", ValueJson: "9"}},
-	})
+	request.SummaryUpdates = runsummary.NoUpdates().
+		Set(pathtree.PathOf("xyz"), 9)
 
 	json, hasMore := pop(t, state, request)
 
@@ -188,6 +196,8 @@ func TestState_Pop_AllSummaryUpdates(t *testing.T) {
 	assert.Equal(t, []string{`{"xyz":9}`}, chunk.Content)
 	assert.Equal(t, 7, chunk.Offset)
 	assert.Nil(t, request.SummaryUpdates)
+	assert.False(t, json.SummaryDelta)
+	assert.Zero(t, state.UnsentSummary)
 	assert.Equal(t, 9, state.LastRunSummarySize)
 	assert.Equal(t, 7, state.SummaryLineNum) // never updated; see docs
 }
@@ -199,22 +209,23 @@ func TestState_Pop_SummaryWithBufferedHistory(t *testing.T) {
 
 	for _, tc := range []struct {
 		name          string
-		delta         bool
+		incremental   bool
 		firstSummary  []string
 		secondSummary []string
 	}{
 		{"full summary fits beside first row", false, []string{summary}, nil},
-		{"delta waits for last row", true, nil, []string{summary}},
+		{"incremental summary waits for last row", true, nil, []string{summary}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := &FileStreamState{
-				SummaryDelta:        tc.delta,
-				MaxRequestSizeBytes: len(lastRow) + len(summary),
-				MaxFileLineSize:     len(summary),
+				IncrementalSummaries: tc.incremental,
+				MaxRequestSizeBytes:  len(lastRow) + len(summary),
+				MaxFileLineSize:      len(summary),
 			}
 			request := &FileStreamRequest{
-				HistoryLines:   []string{firstRow, lastRow},
-				SummaryUpdates: summaryUpdate("acc", "9"),
+				HistoryLines: []string{firstRow, lastRow},
+				SummaryUpdates: runsummary.NoUpdates().
+					Set(pathtree.PathOf("acc"), 9),
 			}
 
 			chunk, more := pop(t, state, request)
@@ -227,55 +238,187 @@ func TestState_Pop_SummaryWithBufferedHistory(t *testing.T) {
 			require.False(t, more)
 			assert.Equal(t, []string{lastRow}, chunk.Files[HistoryFileName].Content)
 			assert.Equal(t, tc.secondSummary, chunk.Files[SummaryFileName].Content)
-			assert.Equal(t, tc.delta, chunk.SummaryDelta)
+			assert.Equal(t, tc.incremental, chunk.SummaryDelta)
 		})
 	}
 }
 
+func TestState_Pop_AllUnsentSummary(t *testing.T) {
+	state := &FileStreamState{
+		MaxFileLineSize:    99,
+		SummaryLineNum:     7,
+		UnsentSummary:      "test summary",
+		LastRunSummarySize: 12,
+	}
+	request := &FileStreamRequest{}
+
+	json, hasMore := pop(t, state, request)
+
+	assert.False(t, hasMore)
+	chunk := json.Files[SummaryFileName]
+	assert.Equal(t, []string{`test summary`}, chunk.Content)
+	assert.Equal(t, 7, chunk.Offset)
+	assert.Nil(t, request.SummaryUpdates)
+	assert.Zero(t, state.UnsentSummary)
+	assert.Equal(t, 12, state.LastRunSummarySize)
+	assert.Equal(t, 7, state.SummaryLineNum) // never updated; see docs
+}
+
 func TestState_Pop_SummaryUpdatesTooLarge(t *testing.T) {
 	state := &FileStreamState{MaxFileLineSize: 99, SummaryLineNum: 7}
-	logger, logs := observabilitytest.NewRecordingTestLogger(t)
-	printer := observability.NewPrinter(0)
 	request := &FileStreamRequest{}
 	request.HistoryLines = []string{"the history"}
-	request.SummaryUpdates = runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{
-			{Key: "key", ValueJson: `"value"`},
-			{Key: "bad", ValueJson: "invalid"},
-		},
-	})
+	request.SummaryUpdates = runsummary.NoUpdates().
+		Set(pathtree.PathOf("key"), "value")
 
-	json, hasMore := state.Pop(request, logger, printer)
+	json, hasMore := pop(t, state, request)
 
 	assert.True(t, hasMore)
 	assert.NotContains(t, json.Files, SummaryFileName)
-	assert.False(t, request.SummaryUpdates.IsEmpty())
+	assert.Nil(t, request.SummaryUpdates)
+	assert.Equal(t, `{"key":"value"}`, state.UnsentSummary)
 	assert.Equal(t, 15, state.LastRunSummarySize)
 	assert.Equal(t, 7, state.SummaryLineNum)
+}
 
-	// History-only arrivals leave the already encoded summary valid.
-	request.Merge(&FileStreamRequest{HistoryLines: []string{"more history"}})
-	json, hasMore = state.Pop(request, logger, printer)
+func TestState_Pop_UnsentSummaryTooLarge(t *testing.T) {
+	state := &FileStreamState{
+		MaxFileLineSize:    99,
+		SummaryLineNum:     7,
+		UnsentSummary:      "unsent summary",
+		LastRunSummarySize: 14,
+	}
+	request := &FileStreamRequest{}
+	request.HistoryLines = []string{"the history"}
+
+	json, hasMore := pop(t, state, request)
+
 	assert.True(t, hasMore)
 	assert.NotContains(t, json.Files, SummaryFileName)
-	assert.Equal(t, 1, strings.Count(logs.String(), "error in path bad"))
+	assert.Equal(t, "unsent summary", state.UnsentSummary)
+	assert.Equal(t, 14, state.LastRunSummarySize)
+	assert.Equal(t, 7, state.SummaryLineNum)
+}
 
-	// A new summary invalidates the encoded line and retries the pending values.
-	request.Merge(&FileStreamRequest{
-		SummaryUpdates: summaryUpdate("added", "2"),
+func TestState_Pop_IncrementalSummary(t *testing.T) {
+	state := &FileStreamState{
+		MaxFileLineSize:      99,
+		SummaryLineNum:       7,
+		IncrementalSummaries: true,
+	}
+
+	// Only the values that are not in the run's history are sent.
+	json, hasMore := pop(t, state, &FileStreamRequest{
+		SummaryUpdates: runsummary.NoUpdates().
+			Set(pathtree.PathOf("set"), 1).
+			SetFromHistory(pathtree.PathOf("logged"), 2),
 	})
-	json, hasMore = state.Pop(request, logger, printer)
+	assert.False(t, hasMore)
+	chunk := json.Files[SummaryFileName]
+	assert.Equal(t, []string{`{"set":1}`}, chunk.Content)
+	assert.Equal(t, 7, chunk.Offset)
+	assert.True(t, json.SummaryDelta)
 
+	// Values that were sent are not sent again.
+	json, _ = pop(t, state, &FileStreamRequest{
+		SummaryUpdates: runsummary.NoUpdates().
+			Set(pathtree.PathOf("other"), 3),
+	})
+	assert.Equal(t, []string{`{"other":3}`}, json.Files[SummaryFileName].Content)
+
+	// Without changes to send, there is no summary.
+	json, _ = pop(t, state, &FileStreamRequest{
+		SummaryUpdates: runsummary.NoUpdates().
+			SetFromHistory(pathtree.PathOf("logged"), 4).
+			Remove(pathtree.PathOf("set")),
+	})
+	assert.NotContains(t, json.Files, SummaryFileName)
+	assert.False(t, json.SummaryDelta)
+}
+
+func TestState_Pop_IncrementalSummary_UnsentChangesAccumulate(t *testing.T) {
+	const history = "the history"
+	state := &FileStreamState{
+		MaxRequestSizeBytes:  len(history),
+		MaxFileLineSize:      99,
+		IncrementalSummaries: true,
+	}
+	request := &FileStreamRequest{
+		HistoryLines: []string{history},
+		SummaryUpdates: runsummary.NoUpdates().
+			Set(pathtree.PathOf("a"), 1).
+			Set(pathtree.PathOf("b"), 2),
+	}
+
+	json, hasMore := pop(t, state, request)
+	assert.True(t, hasMore)
+	assert.NotContains(t, json.Files, SummaryFileName)
+
+	// A history value replaces an unsent change to the same key.
+	request.Merge(&FileStreamRequest{
+		SummaryUpdates: runsummary.NoUpdates().
+			SetFromHistory(pathtree.PathOf("a"), 3).
+			Set(pathtree.PathOf("c"), 4),
+	})
+	json, hasMore = pop(t, state, request)
 	assert.False(t, hasMore)
 	lines := json.Files[SummaryFileName].Content
 	require.Len(t, lines, 1)
-	assert.JSONEq(t, `{"key":"value","added":2}`, lines[0])
-	assert.Nil(t, request.SummaryUpdates)
+	assert.JSONEq(t, `{"b":2,"c":4}`, lines[0])
+}
+
+func TestState_Pop_IncrementalSummary_NoChangesLeft(t *testing.T) {
+	const history = "the history"
+	state := &FileStreamState{
+		MaxRequestSizeBytes:  len(history),
+		MaxFileLineSize:      99,
+		IncrementalSummaries: true,
+	}
+	request := &FileStreamRequest{
+		HistoryLines:   []string{history},
+		SummaryUpdates: runsummary.NoUpdates().Set(pathtree.PathOf("a"), 1),
+	}
+	_, hasMore := pop(t, state, request)
+	assert.True(t, hasMore)
+
+	request.Merge(&FileStreamRequest{
+		SummaryUpdates: runsummary.NoUpdates().
+			SetFromHistory(pathtree.PathOf("a"), 2),
+	})
+	json, hasMore := pop(t, state, request)
+
+	assert.False(t, hasMore)
+	assert.NotContains(t, json.Files, SummaryFileName)
+	assert.Zero(t, state.UnsentSummary)
+}
+
+func TestState_Pop_IncrementalSummary_LineTooLong(t *testing.T) {
+	state := &FileStreamState{
+		MaxFileLineSize:      10,
+		IncrementalSummaries: true,
+	}
+
+	json, _ := pop(t, state, &FileStreamRequest{
+		SummaryUpdates: runsummary.NoUpdates().
+			Set(pathtree.PathOf("long"), "0123456789"),
+	})
+	assert.NotContains(t, json.Files, SummaryFileName)
+
+	// The changes that were too long do not hold back later ones.
+	json, _ = pop(t, state, &FileStreamRequest{
+		SummaryUpdates: runsummary.NoUpdates().Set(pathtree.PathOf("a"), 1),
+	})
+	assert.Equal(t, []string{`{"a":1}`}, json.Files[SummaryFileName].Content)
 }
 
 func TestState_Pop_SummaryLineTooLong(t *testing.T) {
-	state := &FileStreamState{MaxFileLineSize: 1, SummaryLineNum: 7}
-	request := &FileStreamRequest{SummaryUpdates: summaryUpdate("a", "12")}
+	state := &FileStreamState{
+		MaxFileLineSize:    1,
+		SummaryLineNum:     7,
+		UnsentSummary:      "too long",
+		LastRunSummarySize: 8,
+	}
+	request := &FileStreamRequest{}
 	logger, logs := observabilitytest.NewRecordingTestLogger(t)
 	printer := observability.NewPrinter(100)
 
@@ -283,7 +426,7 @@ func TestState_Pop_SummaryLineTooLong(t *testing.T) {
 
 	assert.False(t, hasMore)
 	assert.NotContains(t, json.Files, SummaryFileName)
-	assert.Nil(t, request.SummaryUpdates)
+	assert.Zero(t, state.UnsentSummary)
 	assert.Equal(t, 8, state.LastRunSummarySize)
 	assert.Equal(t, 7, state.SummaryLineNum)
 	assert.Contains(t,
@@ -423,217 +566,4 @@ func TestState_Pop_NoExitCodeIfPartial(t *testing.T) {
 	assert.True(t, hasMore)
 	assert.Nil(t, json.Complete)
 	assert.Nil(t, json.ExitCode)
-}
-
-func summaryUpdate(key, valueJSON string) *runsummary.Updates {
-	return runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{{Key: key, ValueJson: valueJSON}},
-	})
-}
-
-func popSummaryLine(
-	t *testing.T,
-	state *FileStreamState,
-	request *FileStreamRequest,
-) (string, bool) {
-	t.Helper()
-	json, _ := pop(t, state, request)
-	chunk, ok := json.Files[SummaryFileName]
-	if !ok {
-		return "", false
-	}
-	require.Len(t, chunk.Content, 1)
-	return chunk.Content[0], json.SummaryDelta
-}
-
-func deltaState() *FileStreamState {
-	return &FileStreamState{
-		SummaryDelta:        true,
-		MaxFileLineSize:     999,
-		MaxRequestSizeBytes: 999,
-	}
-}
-
-func TestState_Pop_SummaryDelta(t *testing.T) {
-	removeA := runsummary.FromProto(&spb.SummaryRecord{
-		Remove: []*spb.SummaryItem{{Key: "a"}},
-	})
-	steps := []struct {
-		name      string
-		request   *FileStreamRequest
-		want      string
-		wantDelta bool
-	}{
-		{"changes are deltas",
-			&FileStreamRequest{SummaryUpdates: summaryUpdate("a", "1")},
-			`{"a":1}`, true},
-		{"only what changed",
-			&FileStreamRequest{SummaryUpdates: summaryUpdate("b", "2")},
-			`{"b":2}`, true},
-		{"removal is full",
-			&FileStreamRequest{SummaryUpdates: removeA},
-			`{"b":2}`, false},
-		{"deltas after removal",
-			&FileStreamRequest{SummaryUpdates: summaryUpdate("c", "3")},
-			`{"c":3}`, true},
-		{"no change, no summary",
-			&FileStreamRequest{EventsLines: []string{`{"cpu":1}`}},
-			"", false},
-		{"setting an existing key to null emits no delta",
-			&FileStreamRequest{SummaryUpdates: summaryUpdate("b", "null")},
-			"", false},
-		{"finish checkpoints even with no pending updates",
-			&FileStreamRequest{Complete: true},
-			`{"c":3}`, false},
-	}
-	state := deltaState()
-
-	for _, step := range steps {
-		line, isDelta := popSummaryLine(t, state, step.request)
-
-		if step.want == "" {
-			assert.Empty(t, line, step.name)
-		} else {
-			assert.JSONEq(t, step.want, line, step.name)
-		}
-		assert.Equal(t, step.wantDelta, isDelta, step.name)
-	}
-}
-
-func TestState_Pop_FullSummaryWithoutDeltas(t *testing.T) {
-	state := &FileStreamState{MaxFileLineSize: 999, MaxRequestSizeBytes: 999}
-	popSummaryLine(t, state,
-		&FileStreamRequest{SummaryUpdates: summaryUpdate("a", "1")})
-
-	line, isDelta := popSummaryLine(t, state,
-		&FileStreamRequest{SummaryUpdates: summaryUpdate("b", "2")})
-	assert.JSONEq(t, `{"a":1,"b":2}`, line)
-	assert.False(t, isDelta)
-
-	line, _ = popSummaryLine(t, state, &FileStreamRequest{Complete: true})
-	assert.Empty(t, line)
-}
-
-func TestState_Pop_FinalCheckpoint(t *testing.T) {
-	const history = `{"acc":0.6}`
-	const delta = `{"best":0.7}`
-	const full = `{"acc":0.6,"best":0.7}`
-	type chunk map[string]string
-	for _, tc := range []struct {
-		name                    string
-		requestLimit, lineLimit int
-		chunks                  []chunk
-	}{
-		{"shares last request", len(full) + len("done"), len(full), []chunk{
-			{HistoryFileName: history, SummaryFileName: delta}, {OutputFileName: "done", SummaryFileName: full},
-		}},
-		{"waits for room", len(delta), len(full), []chunk{
-			{HistoryFileName: history}, {SummaryFileName: delta}, {OutputFileName: "done"}, {SummaryFileName: full},
-		}},
-		{"checkpoint too large", len(delta), len(delta), []chunk{
-			{HistoryFileName: history}, {SummaryFileName: delta}, {OutputFileName: "done"},
-		}},
-		{"delta already occupies summary line", 999, len(full), []chunk{
-			{HistoryFileName: history, SummaryFileName: delta, OutputFileName: "done"}, {SummaryFileName: full},
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			logger, logs := observabilitytest.NewRecordingTestLogger(t)
-			printer := observability.NewPrinter(10)
-			state := &FileStreamState{
-				SummaryDelta:        true,
-				MaxRequestSizeBytes: tc.requestLimit,
-				MaxFileLineSize:     tc.lineLimit,
-			}
-			request := &FileStreamRequest{
-				HistoryLines: []string{history},
-				SummaryUpdates: runsummary.FromProto(&spb.SummaryRecord{
-					Update: []*spb.SummaryItem{
-						{Key: "acc", ValueJson: "0.6", FromHistory: true},
-						{Key: "best", ValueJson: "0.7"},
-					},
-				}),
-				ConsoleLines: &sparselist.SparseList[string]{},
-				Complete:     true,
-				ExitCode:     5,
-			}
-			request.ConsoleLines.Put(0, "done")
-
-			for i, files := range tc.chunks {
-				final := i == len(tc.chunks)-1
-				json, more := state.Pop(request, logger, printer)
-				require.Equal(t, !final, more)
-				require.Len(t, json.Files, len(files))
-				for file, wantLine := range files {
-					lines := json.Files[file].Content
-					require.Len(t, lines, 1, file)
-					if file == SummaryFileName {
-						assert.JSONEq(t, wantLine, lines[0])
-					} else {
-						assert.Equal(t, wantLine, lines[0])
-					}
-				}
-				assert.Equal(t, files[SummaryFileName] == delta, json.SummaryDelta)
-				if final {
-					assert.Equal(t, new(true), json.Complete)
-					assert.Equal(t, new(int32(5)), json.ExitCode)
-				} else {
-					assert.Nil(t, json.Complete)
-				}
-			}
-			assert.Empty(t, printer.Read())
-			if tc.lineLimit < len(full) {
-				assert.Contains(t, logs.String(), "run summary line too long")
-			}
-		})
-	}
-}
-
-func TestState_Pop_FinalRemovalServesAsCheckpoint(t *testing.T) {
-	state := deltaState()
-	pop(t, state, &FileStreamRequest{SummaryUpdates: summaryUpdate("loss", "1")})
-	request := &FileStreamRequest{
-		SummaryUpdates: runsummary.FromProto(&spb.SummaryRecord{
-			Remove: []*spb.SummaryItem{{Key: "loss"}},
-		}),
-		Complete: true,
-	}
-	json, more := pop(t, state, request)
-	assert.False(t, more)
-	assert.Equal(t, new(true), json.Complete)
-	assert.False(t, json.SummaryDelta)
-	assert.Equal(t, []string{`{}`}, json.Files[SummaryFileName].Content)
-}
-
-func TestState_Pop_SummaryDeltaThatDoesNotFitAccumulates(t *testing.T) {
-	state := deltaState()
-	state.MaxRequestSizeBytes = 10
-
-	request := &FileStreamRequest{
-		HistoryLines:   []string{"the history"},
-		SummaryUpdates: summaryUpdate("b", "2"),
-	}
-	json, hasMore := pop(t, state, request)
-	assert.True(t, hasMore)
-	assert.NotContains(t, json.Files, SummaryFileName)
-
-	request.Merge(&FileStreamRequest{SummaryUpdates: summaryUpdate("c", "3")})
-	line, isDelta := popSummaryLine(t, state, request)
-	assert.JSONEq(t, `{"b":2,"c":3}`, line)
-	assert.True(t, isDelta)
-}
-
-func TestState_Pop_SummaryDeltaAfterTooLargeSummary(t *testing.T) {
-	state := deltaState()
-	state.MaxFileLineSize = 12
-
-	line, _ := popSummaryLine(t, state, &FileStreamRequest{
-		SummaryUpdates: summaryUpdate("big", `"a long value"`),
-	})
-	assert.Empty(t, line)
-
-	line, isDelta := popSummaryLine(t, state,
-		&FileStreamRequest{SummaryUpdates: summaryUpdate("b", "2")})
-	assert.JSONEq(t, `{"b":2}`, line)
-	assert.True(t, isDelta)
 }

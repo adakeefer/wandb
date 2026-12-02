@@ -22,7 +22,6 @@ import (
 	"github.com/wandb/wandb/core/internal/mailbox"
 	"github.com/wandb/wandb/core/internal/observability"
 	"github.com/wandb/wandb/core/internal/observabilitytest"
-	"github.com/wandb/wandb/core/internal/pathtree"
 	"github.com/wandb/wandb/core/internal/runfiles"
 	"github.com/wandb/wandb/core/internal/runhandle"
 	"github.com/wandb/wandb/core/internal/runsummary"
@@ -100,7 +99,9 @@ func makeSenderWithFileStream(
 			"run1",
 			runupserter.RunUpserterParams{Settings: settings},
 		)
+		finishInit := runHandle.WillInit()
 		assert.NoError(t, runHandle.Init(upserter))
+		finishInit()
 	}
 
 	senderFactory := stream.SenderFactory{
@@ -119,7 +120,6 @@ func makeSenderWithFileStream(
 		Peeker:                  &observability.Peeker{},
 		FeatureProvider:         featurechecker.New(nil, logger),
 		RunHandle:               runHandle,
-		HistoryStepTracker:      stream.NewHistoryStepTracker(logger, runHandle),
 	}
 	if len(stats) > 0 {
 		senderFactory.Stats = stats[0]
@@ -191,7 +191,7 @@ func TestSendSummaryIgnoresInboundStep(t *testing.T) {
 	request := fileStream.GetRequest(x.Settings)
 
 	summary := runsummary.New()
-	require.NoError(t, request.SummaryUpdates.Apply(summary))
+	request.SummaryUpdates.Apply(summary)
 	summaryMap := summary.ToNestedMaps()
 	assert.Equal(t, map[string]any{"loss": 1.23, "_step": int64(0)}, summaryMap)
 }
@@ -212,10 +212,10 @@ func TestSendHistoryAppliesSteps(t *testing.T) {
 	require.Len(t, request.HistoryLines, 1)
 	assert.JSONEq(t, `{"loss": 1.23, "_step": 0}`, request.HistoryLines[0])
 
-	// _step comes from the history row, so a summary delta leaves it out.
-	delta := pathtree.New[any]()
-	require.NoError(t, request.SummaryUpdates.ApplyWithDelta(runsummary.New(), delta))
-	assert.True(t, delta.IsEmpty())
+	// _step is in the history row, so an incremental summary leaves it out.
+	withoutHistory := runsummary.New()
+	request.SummaryUpdates.ApplyWithoutHistory(withoutHistory)
+	assert.True(t, withoutHistory.IsEmpty())
 }
 
 func sendHistoryItems(x testFixtures, items ...*spb.HistoryItem) {

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/wandb/wandb/core/internal/pathtree"
 	"github.com/wandb/wandb/core/internal/runsummary"
@@ -11,21 +12,16 @@ import (
 	spb "github.com/wandb/wandb/core/pkg/service_go_proto"
 )
 
-func TestUpdates_Apply_InsertsRemovesAndCollectsErrors(t *testing.T) {
+func TestUpdates_Apply_InsertsAndRemoves(t *testing.T) {
 	rs := runsummary.New()
 	rs.Set(pathtree.PathOf("x"), 1)
 	rs.Set(pathtree.PathOf("y"), 2)
 
-	err := runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{
-			{Key: "x", ValueJson: `3.5`},
-			{Key: "z", ValueJson: `"this is z"`},
-			{Key: "oops", ValueJson: `<not valid JSON>`},
-		},
-		Remove: []*spb.SummaryItem{
-			{Key: "y"},
-		},
-	}).Apply(rs)
+	runsummary.NoUpdates().
+		Set(pathtree.PathOf("x"), 3.5).
+		Set(pathtree.PathOf("z"), "this is z").
+		Remove(pathtree.PathOf("y")).
+		Apply(rs)
 
 	assert.Equal(t,
 		map[string]any{
@@ -33,45 +29,31 @@ func TestUpdates_Apply_InsertsRemovesAndCollectsErrors(t *testing.T) {
 			"z": "this is z",
 		},
 		rs.ToNestedMaps())
-	assert.ErrorContains(t, err, "failed to update some keys")
-	assert.ErrorContains(t, err, "oops")
 }
 
 func TestUpdates_Apply_NilMakesNoChanges(t *testing.T) {
 	rs := runsummary.New()
 
 	var nilUpdates *runsummary.Updates
-	err := nilUpdates.Apply(rs)
 
-	assert.NoError(t, err)
+	assert.NotPanics(t, func() { nilUpdates.Apply(rs) })
 }
 
 func TestUpdates_Merge(t *testing.T) {
-	u1 := runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{
-			{Key: "update-then-remove", ValueJson: `"test"`},
-		},
-		Remove: []*spb.SummaryItem{
-			{Key: "remove-then-update"},
-		},
-	})
-	u2 := runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{
-			{Key: "remove-then-update", ValueJson: `7`},
-		},
-		Remove: []*spb.SummaryItem{
-			{Key: "update-then-remove"},
-		},
-	})
+	u1 := runsummary.NoUpdates().
+		Set(pathtree.PathOf("update-then-remove"), "test").
+		Remove(pathtree.PathOf("remove-then-update"))
+	u2 := runsummary.NoUpdates().
+		Set(pathtree.PathOf("remove-then-update"), int64(7)).
+		Remove(pathtree.PathOf("update-then-remove"))
 	rs := runsummary.New()
 	rs.Set(pathtree.PathOf("not-changed-at-all"), "not changed")
 	rs.Set(pathtree.PathOf("update-then-remove"), "initial")
 	rs.Set(pathtree.PathOf("remove-then-update"), "initial")
 
 	u1.Merge(u2)
-	err := u1.Apply(rs)
+	u1.Apply(rs)
 
-	assert.NoError(t, err)
 	assert.Equal(t,
 		map[string]any{
 			"not-changed-at-all": "not changed",
@@ -90,18 +72,20 @@ func TestUpdates_Merge_NilMakesNoChanges(t *testing.T) {
 
 func TestUpdates_FromProto(t *testing.T) {
 	rs := runsummary.New()
+	rs.Set(pathtree.PathOf("to-be-removed"), 99)
 
-	err := runsummary.FromProto(&spb.SummaryRecord{
+	updates, err := runsummary.FromProto(&spb.SummaryRecord{
 		Update: []*spb.SummaryItem{
-			{Key: "invalid-but-removed", ValueJson: "<not valid JSON>"},
+			{Key: "invalid", ValueJson: "Ã"},
 			{NestedKey: []string{"good", "key"}, ValueJson: "123"},
 		},
 		Remove: []*spb.SummaryItem{
-			{Key: "invalid-but-removed"},
+			{Key: "to-be-removed"},
 		},
-	}).Apply(rs)
+	})
+	updates.Apply(rs)
 
-	assert.NoError(t, err)
+	assert.ErrorContains(t, err, "Ã") // error only includes 1 character
 	assert.Equal(t,
 		map[string]any{
 			"good": map[string]any{
@@ -111,51 +95,72 @@ func TestUpdates_FromProto(t *testing.T) {
 		rs.ToNestedMaps())
 }
 
-func TestUpdates_IgnoreStep_DiscardsUpdate(t *testing.T) {
+func TestUpdates_Set(t *testing.T) {
 	rs := runsummary.New()
-	rs.Set(pathtree.PathOf("_step"), int64(4))
-	rs.Set(pathtree.PathOf("loss"), 1.23)
+	rs.Set(pathtree.PathOf("x"), int64(1))
+	rs.Set(pathtree.PathOf("y"), 1.23)
 
-	updates := runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{
-			{Key: "loss", ValueJson: "0.5"},
-			{Key: "_step", ValueJson: "999"},
-		},
-	})
-	updates.IgnoreStep()
-	err := updates.Apply(rs)
+	runsummary.NoUpdates().
+		Set(pathtree.PathOf("x"), int64(999)).
+		Apply(rs)
 
-	assert.NoError(t, err)
 	assert.Equal(t,
 		map[string]any{
-			"_step": int64(4),
-			"loss":  float64(0.5),
+			"x": int64(999),
+			"y": float64(1.23),
 		},
 		rs.ToNestedMaps())
 }
 
-func TestUpdates_IgnoreStep_DiscardsRemoval(t *testing.T) {
+func TestUpdates_Remove(t *testing.T) {
 	rs := runsummary.New()
-	rs.Set(pathtree.PathOf("_step"), int64(4))
+	rs.Set(pathtree.PathOf("x"), int64(1))
+	rs.Set(pathtree.PathOf("y"), 1.23)
 
-	updates := runsummary.FromProto(&spb.SummaryRecord{
-		Remove: []*spb.SummaryItem{{Key: "_step"}},
-	})
-	updates.IgnoreStep()
-	err := updates.Apply(rs)
+	runsummary.NoUpdates().
+		Remove(pathtree.PathOf("y")).
+		Apply(rs)
 
-	assert.NoError(t, err)
 	assert.Equal(t,
-		map[string]any{"_step": int64(4)},
+		map[string]any{
+			"x": int64(1),
+		},
+		rs.ToNestedMaps())
+}
+
+func TestUpdates_Ignore(t *testing.T) {
+	rs := runsummary.New()
+	rs.Set(pathtree.PathOf("x"), int64(1))
+	rs.Set(pathtree.PathOf("y"), 1.23)
+
+	runsummary.NoUpdates().
+		Set(pathtree.PathOf("x"), int64(999)).
+		Ignore(pathtree.PathOf("x")).
+		Apply(rs)
+
+	runsummary.NoUpdates().
+		Remove(pathtree.PathOf("y")).
+		Ignore(pathtree.PathOf("y")).
+		Apply(rs)
+
+	assert.Equal(t,
+		map[string]any{
+			"x": int64(1),
+			"y": float64(1.23),
+		},
 		rs.ToNestedMaps())
 }
 
 func TestUpdates_IgnoreStep_NilIsNoOp(t *testing.T) {
 	var updates *runsummary.Updates
-	updates.IgnoreStep()
+
+	assert.NotPanics(t, func() { updates.Ignore(pathtree.PathOf("x")) })
 }
 
 func TestUpdates_IsEmpty(t *testing.T) {
+	updatesFromEmptyProto, err := runsummary.FromProto(&spb.SummaryRecord{})
+	require.NoError(t, err)
+
 	testCases := []struct {
 		name    string
 		updates *runsummary.Updates
@@ -173,14 +178,12 @@ func TestUpdates_IsEmpty(t *testing.T) {
 		},
 		{
 			name:    "updates from empty proto is empty",
-			updates: runsummary.FromProto(&spb.SummaryRecord{}),
+			updates: updatesFromEmptyProto,
 			isEmpty: true,
 		},
 		{
-			name: "non-empty updates is not empty",
-			updates: runsummary.FromProto(&spb.SummaryRecord{
-				Remove: []*spb.SummaryItem{{Key: "x"}},
-			}),
+			name:    "non-empty updates is not empty",
+			updates: runsummary.NoUpdates().Remove(pathtree.PathOf("x")),
 			isEmpty: false,
 		},
 	}
@@ -192,55 +195,70 @@ func TestUpdates_IsEmpty(t *testing.T) {
 	}
 }
 
-func TestUpdates_ApplyWithDelta(t *testing.T) {
-	updates := runsummary.FromProto(&spb.SummaryRecord{
-		Update: []*spb.SummaryItem{
-			{NestedKey: []string{"_wandb", "runtime"}, ValueJson: `12`},
-			{Key: "loss", ValueJson: `{"min":0.2}`},
-			{Key: "acc", ValueJson: `0.8`, FromHistory: true},
-			{Key: "bad", ValueJson: "invalid"},
-			{Key: "unset", ValueJson: "null"},
-		},
-		Remove: []*spb.SummaryItem{{Key: "gone"}},
-	})
+func TestUpdates_ApplyWithoutHistory(t *testing.T) {
+	rs := runsummary.New()
+	rs.Set(pathtree.PathOf("set-then-logged"), 1)
+	rs.Set(pathtree.PathOf("removed"), 2)
 
-	delta := pathtree.New[any]()
-	err := updates.ApplyWithDelta(runsummary.New(), delta)
-	assert.ErrorContains(t, err, "bad")
-	assert.Equal(t, map[string]any{
-		"_wandb": map[string]any{"runtime": int64(12)},
-		"loss":   map[string]any{"min": 0.2},
-	}, delta.CloneTree())
-	assert.ErrorContains(t, updates.Apply(runsummary.New()), "bad")
+	runsummary.NoUpdates().
+		Set(pathtree.PathOf("set"), 3).
+		SetFromHistory(pathtree.PathOf("logged"), 4).
+		SetFromHistory(pathtree.PathOf("set-then-logged"), 5).
+		Remove(pathtree.PathOf("removed")).
+		ApplyWithoutHistory(rs)
+
+	assert.Equal(t, map[string]any{"set": 3}, rs.ToNestedMaps())
 }
 
-func TestUpdates_Merge_LatestWriteDecidesFromHistory(t *testing.T) {
-	logged := &spb.SummaryItem{Key: "acc", ValueJson: `0.8`, FromHistory: true}
-	set := &spb.SummaryItem{Key: "acc", ValueJson: `0.9`}
+func TestUpdates_FromProto_FromHistory(t *testing.T) {
+	updates, err := runsummary.FromProto(&spb.SummaryRecord{
+		Update: []*spb.SummaryItem{
+			{Key: "set", ValueJson: `1`},
+			{Key: "logged", ValueJson: `2`, FromHistory: true},
+		},
+	})
+	require.NoError(t, err)
+	full := runsummary.New()
+	withoutHistory := runsummary.New()
+
+	updates.Apply(full)
+	updates.ApplyWithoutHistory(withoutHistory)
+
+	assert.Equal(t,
+		map[string]any{"set": int64(1), "logged": int64(2)},
+		full.ToNestedMaps())
+	assert.Equal(t,
+		map[string]any{"set": int64(1)},
+		withoutHistory.ToNestedMaps())
+}
+
+func TestUpdates_Merge_LastWriteDecidesFromHistory(t *testing.T) {
+	path := pathtree.PathOf("x")
+	set := func() *runsummary.Updates {
+		return runsummary.NoUpdates().Set(path, "set")
+	}
+	logged := func() *runsummary.Updates {
+		return runsummary.NoUpdates().SetFromHistory(path, "logged")
+	}
 
 	testCases := []struct {
 		name   string
-		first  *spb.SummaryItem
-		second *spb.SummaryItem
-		want   string
+		first  *runsummary.Updates
+		second *runsummary.Updates
+		want   map[string]any
 	}{
-		{"set after log is sent", logged, set, `{"acc":0.9}`},
-		{"log after set is not sent", set, logged, `{}`},
+		{"set after logged", logged(), set(), map[string]any{"x": "set"}},
+		{"logged after set", set(), logged(), map[string]any{}},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			updates := runsummary.FromProto(
-				&spb.SummaryRecord{Update: []*spb.SummaryItem{tc.first}})
-			updates.Merge(runsummary.FromProto(
-				&spb.SummaryRecord{Update: []*spb.SummaryItem{tc.second}}))
+			rs := runsummary.New()
 
-			delta := pathtree.New[any]()
-			assert.NoError(t, updates.ApplyWithDelta(runsummary.New(), delta))
-			json, err := delta.ToExtendedJSON()
+			tc.first.Merge(tc.second)
+			tc.first.ApplyWithoutHistory(rs)
 
-			assert.NoError(t, err)
-			assert.JSONEq(t, tc.want, string(json))
+			assert.Equal(t, tc.want, rs.ToNestedMaps())
 		})
 	}
 }

@@ -13,20 +13,22 @@ import (
 
 // Updates is a collection of updates to a run's summary.
 //
-// A nil value acts like no updates but cannot be mutated with Merge.
+// A nil value acts like no updates but cannot be mutated with Merge/Set/Remove.
 type Updates struct {
 	// update contains values to add to or change in the summary.
-	update *pathtree.PathTree[updatedValue]
+	//
+	// Leaves in the tree are JSON-encodable values (supporting +-Infinity
+	// and NaN).
+	update *pathtree.PathTree[any]
 
 	// remove contains paths to remove from the summary.
 	//
 	// None of the paths appear in 'update'.
 	remove *pathtree.PathTree[struct{}]
-}
 
-type updatedValue struct {
-	json        string // Extended JSON supports NaN and infinities.
-	fromHistory bool
+	// fromHistory contains the paths in 'update' whose value is the path's
+	// latest history value.
+	fromHistory *pathtree.PathTree[struct{}]
 }
 
 // IsEmpty returns whether the Updates instance contains any changes.
@@ -36,50 +38,89 @@ func (u *Updates) IsEmpty() bool {
 	return u == nil || (u.update.IsEmpty() && u.remove.IsEmpty())
 }
 
-// HasRemovals returns whether the Updates instance removes any path.
-//
-// Returns false given nil.
-func (u *Updates) HasRemovals() bool {
-	return u != nil && !u.remove.IsEmpty()
-}
-
 // NoUpdates returns a mutable Updates instance that makes no changes.
 func NoUpdates() *Updates {
 	return &Updates{
-		update: pathtree.New[updatedValue](),
-		remove: pathtree.New[struct{}](),
+		update:      pathtree.New[any](),
+		remove:      pathtree.New[struct{}](),
+		fromHistory: pathtree.New[struct{}](),
 	}
 }
 
 // FromProto makes Updates from a SummaryRecord.
-func FromProto(record *spb.SummaryRecord) *Updates {
+//
+// Always returns a mutable, non-nil `Updates` instance, even on error.
+// A partial success is possible if some values' JSON strings cannot be
+// unmarshaled.
+func FromProto(record *spb.SummaryRecord) (*Updates, error) {
+	var errs []error
 	u := NoUpdates()
 
 	for _, item := range record.GetUpdate() {
 		path := keyPath(item)
-		u.update.Set(path, updatedValue{
-			json:        item.GetValueJson(),
-			fromHistory: item.GetFromHistory(),
-		})
+
+		value, err := simplejsonext.UnmarshalString(item.GetValueJson())
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %v", toDottedPath(path), err))
+			continue
+		}
+
+		if item.GetFromHistory() {
+			u.SetFromHistory(path, value)
+		} else {
+			u.Set(path, value)
+		}
 	}
 
 	for _, item := range record.GetRemove() {
-		path := keyPath(item)
-		u.remove.Set(path, struct{}{})
-		u.update.Remove(path)
+		u.Remove(keyPath(item))
 	}
 
+	return u, errors.Join(errs...)
+}
+
+// Ignore makes this instance neither remove nor update a path.
+//
+// Returns self for a fluent API.
+func (u *Updates) Ignore(path pathtree.TreePath) *Updates {
+	if u == nil {
+		return nil
+	}
+
+	u.update.Remove(path)
+	u.remove.Remove(path)
+	u.fromHistory.Remove(path)
 	return u
 }
 
-// IgnoreStep discards changes to _step.
-func (u *Updates) IgnoreStep() {
-	if u == nil {
-		return
-	}
-	step := pathtree.PathOf("_step")
-	u.update.Remove(step)
-	u.remove.Remove(step)
+// Set makes this instance update the given summary path to the given value.
+//
+// Returns self for a fluent API.
+func (u *Updates) Set(path pathtree.TreePath, value any) *Updates {
+	u.remove.Remove(path)
+	u.fromHistory.Remove(path)
+	u.update.Set(path, value)
+	return u
+}
+
+// SetFromHistory is like Set for a value that is the path's latest history
+// value.
+//
+// Returns self for a fluent API.
+func (u *Updates) SetFromHistory(path pathtree.TreePath, value any) *Updates {
+	u.Set(path, value)
+	u.fromHistory.Set(path, struct{}{})
+	return u
+}
+
+// Remove makes this instance remove the given path from a run summary.
+//
+// Returns self for a fluent API.
+func (u *Updates) Remove(path pathtree.TreePath) *Updates {
+	u.remove.Set(path, struct{}{})
+	u.update.Remove(path)
+	u.fromHistory.Remove(path)
+	return u
 }
 
 // Merge merges the given Updates into this Updates instance,
@@ -91,51 +132,55 @@ func (u *Updates) Merge(newUpdates *Updates) {
 	}
 
 	newUpdates.update.ForEachLeaf(
-		func(path pathtree.TreePath, value updatedValue) bool {
-			u.remove.Remove(path)
-			u.update.Set(path, value)
+		func(path pathtree.TreePath, value any) bool {
+			if newUpdates.isFromHistory(path) {
+				u.SetFromHistory(path, value)
+			} else {
+				u.Set(path, value)
+			}
 			return true
 		})
 
 	newUpdates.remove.ForEachLeaf(
 		func(path pathtree.TreePath, _ struct{}) bool {
-			u.remove.Set(path, struct{}{})
-			u.update.Remove(path)
+			u.Remove(path)
 			return true
 		})
 }
 
-// Apply modifies the summary with these updates.
-//
-// A partial success is possible if some values' JSON strings cannot be
-// unmarshaled.
-func (u *Updates) Apply(rs *RunSummary) error {
-	return u.ApplyWithDelta(rs, nil)
+// isFromHistory returns whether the update at the path is the path's latest
+// history value.
+func (u *Updates) isFromHistory(path pathtree.TreePath) bool {
+	_, ok := u.fromHistory.GetLeaf(path)
+	return ok
 }
 
-// ApplyWithDelta also copies explicit values into delta when supplied.
-// Both wire formats omit null values, so a delta cannot clear a key this way.
-func (u *Updates) ApplyWithDelta(rs *RunSummary, delta *pathtree.PathTree[any]) error {
+// Apply modifies the summary with these updates.
+func (u *Updates) Apply(rs *RunSummary) {
+	u.apply(rs, false)
+}
+
+// ApplyWithoutHistory modifies a summary that leaves out latest history
+// values.
+//
+// It is like Apply, except that a path updated to its latest history value
+// is removed from the summary.
+func (u *Updates) ApplyWithoutHistory(rs *RunSummary) {
+	u.apply(rs, true)
+}
+
+func (u *Updates) apply(rs *RunSummary, withoutHistory bool) {
 	if u == nil {
-		return nil
+		return
 	}
 
-	var errs []error
-
 	u.update.ForEachLeaf(
-		func(path pathtree.TreePath, v updatedValue) bool {
-			value, err := simplejsonext.UnmarshalString(v.json)
-
-			if err != nil {
-				errs = append(errs,
-					fmt.Errorf("error in path %s: %v", toDottedPath(path), err))
+		func(path pathtree.TreePath, value any) bool {
+			if withoutHistory && u.isFromHistory(path) {
+				rs.Remove(path)
 			} else {
 				rs.Set(path, value)
-				if delta != nil && !v.fromHistory && value != nil {
-					delta.Set(path, value)
-				}
 			}
-
 			return true
 		})
 
@@ -144,14 +189,6 @@ func (u *Updates) ApplyWithDelta(rs *RunSummary, delta *pathtree.PathTree[any]) 
 			rs.Remove(path)
 			return true
 		})
-
-	if len(errs) > 0 {
-		return fmt.Errorf(
-			"runsummary: failed to update some keys: %v",
-			errors.Join(errs...))
-	}
-
-	return nil
 }
 
 // toDottedPath escapes dots in the path components and concatenates them

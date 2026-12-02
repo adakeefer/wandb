@@ -94,7 +94,7 @@ func TestFetchInitialState_SummaryDelta(t *testing.T) {
 
 			state := fs.fetchInitialState("entity", "project", nil)
 
-			assert.Equal(t, tc.want, state.SummaryDelta)
+			assert.Equal(t, tc.want, state.IncrementalSummaries)
 			assert.True(t, client.AllStubsUsed())
 			if !tc.feature {
 				assert.Empty(t, client.AllRequests())
@@ -118,7 +118,7 @@ func TestFetchInitialState_SlowFeatureLookupFallsBackToFull(t *testing.T) {
 
 		start := time.Now()
 		state := fs.fetchInitialState("entity", "project", nil)
-		assert.False(t, state.SummaryDelta)
+		assert.False(t, state.IncrementalSummaries)
 		assert.Equal(t, summaryDeltaQueryTimeout, time.Since(start))
 		assert.Len(t, client.AllRequests(), 1)
 	})
@@ -138,6 +138,6 @@ func TestFetchInitialState_NoGraphqlClient(t *testing.T) {
 		HistoryChunk: 7,
 	})
 
-	assert.False(t, state.SummaryDelta)
+	assert.False(t, state.IncrementalSummaries)
 	assert.Equal(t, 7, state.HistoryLineNum)
 }

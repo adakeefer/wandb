@@ -201,36 +201,8 @@ func (s *FileStreamState) popSummary(
 	printer *observability.Printer,
 ) {
 	if !request.SummaryUpdates.IsEmpty() {
-		if s.RunSummary == nil {
-			s.RunSummary = runsummary.New()
-		}
-
-		if s.IncrementalSummaries {
-			request.SummaryUpdates.ApplyWithoutHistory(s.RunSummary)
-		} else {
-			request.SummaryUpdates.Apply(s.RunSummary)
-		}
+		s.applySummaryUpdates(request.SummaryUpdates, logger)
 		request.SummaryUpdates = nil
-
-		if s.IncrementalSummaries && s.RunSummary.IsEmpty() {
-			// There are no changes to send, including any that were unsent.
-			s.RunSummary = nil
-			s.UnsentSummary = ""
-			return
-		}
-
-		summaryJSON, err := s.RunSummary.Serialize()
-		if err != nil {
-			// On error, we don't modify UnsentSummary so that we still upload
-			// a previous successfully-serialized value.
-			logger.CaptureError(
-				"filestream",
-				fmt.Errorf("filestream: failed to serialize summary: %v", err),
-			)
-		} else {
-			s.UnsentSummary = string(summaryJSON)
-			s.LastRunSummarySize = len(summaryJSON)
-		}
 	}
 
 	if s.UnsentSummary == "" {
@@ -273,6 +245,42 @@ func (s *FileStreamState) popSummary(
 	s.UnsentSummary = ""
 	if s.IncrementalSummaries {
 		s.RunSummary = nil
+	}
+}
+
+// applySummaryUpdates updates RunSummary and serializes it into UnsentSummary.
+func (s *FileStreamState) applySummaryUpdates(
+	updates *runsummary.Updates,
+	logger *observability.CoreLogger,
+) {
+	if s.RunSummary == nil {
+		s.RunSummary = runsummary.New()
+	}
+
+	if s.IncrementalSummaries {
+		updates.ApplyWithoutHistory(s.RunSummary)
+	} else {
+		updates.Apply(s.RunSummary)
+	}
+
+	if s.IncrementalSummaries && s.RunSummary.IsEmpty() {
+		// There are no changes to send, including any that were unsent.
+		s.RunSummary = nil
+		s.UnsentSummary = ""
+		return
+	}
+
+	summaryJSON, err := s.RunSummary.Serialize()
+	if err != nil {
+		// On error, we don't modify UnsentSummary so that we still upload
+		// a previous successfully-serialized value.
+		logger.CaptureError(
+			"filestream",
+			fmt.Errorf("filestream: failed to serialize summary: %v", err),
+		)
+	} else {
+		s.UnsentSummary = string(summaryJSON)
+		s.LastRunSummarySize = len(summaryJSON)
 	}
 }
 

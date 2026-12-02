@@ -1,0 +1,8 @@
+run:
+  comment: Synthetic repeatability check
+  seed: 41
+ensemble:
+  enabled: true
+  project: simulation-sandbox
+  notes: ${run.comment}
+  log_artifacts: false
